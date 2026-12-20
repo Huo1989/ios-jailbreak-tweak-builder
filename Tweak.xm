@@ -13,7 +13,8 @@ typedef struct { CCUILayoutPoint origin; CCUILayoutSize size; } CCUILayoutRect;
 
 static CFStringRef const kCCMDomain = CFSTR("com.huo1989.ccmediasizer");
 static CFStringRef const kCCMChangedNotification = CFSTR("com.huo1989.ccmediasizer/preferencesChanged");
-static NSString *const kLogPath = @"/var/mobile/Documents/ccm_debug.log";
+// 多路径冗余：只要 tweak 被加载，至少有一个路径能写成
+static NSArray *const kLogPaths = nil;
 
 static BOOL gEnabled = YES;
 static NSInteger gMode = 0;
@@ -22,26 +23,38 @@ static NSInteger gHeight = 2;
 static int gSizesHookLogCount = 0;   // 限制日志量
 static int gLayoutHookLogCount = 0;
 
-// ---------- 诊断日志：写文件，用户可用 Filza 查看发我 ----------
+// ---------- 诊断日志：多路径冗余，用户可用 Filza 查看发我 ----------
+static NSArray *CCMLogPaths(void) {
+    return @[@"/tmp/ccm_debug.log",
+             @"/var/mobile/Documents/ccm_debug.log",
+             @"/var/jb/var/mobile/Documents/ccm_debug.log"];
+}
+
 static void CCMLog(NSString *fmt, ...) {
     va_list args;
     va_start(args, fmt);
     NSString *msg = [[NSString alloc] initWithFormat:fmt arguments:args];
     va_end(args);
-    NSString *line = [NSString stringWithFormat:@"%@ %@\n",
-        [NSDate.date description], msg];
-    NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:kLogPath];
-    if (fh) {
-        [fh seekToEndOfFile];
-        [fh writeData:[line dataUsingEncoding:NSUTF8StringEncoding]];
-        [fh closeFile];
-    } else {
-        [line writeToFile:kLogPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    NSString *line = [NSString stringWithFormat:@"%@ %@\n", [NSDate.date description], msg];
+    NSData *data = [line dataUsingEncoding:NSUTF8StringEncoding];
+    for (NSString *path in CCMLogPaths()) {
+        @try {
+            NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:path];
+            if (fh) {
+                [fh seekToEndOfFile];
+                [fh writeData:data];
+                [fh closeFile];
+            } else {
+                [line writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
+            }
+        } @catch (__unused NSException *e) {}
     }
 }
 
 static void CCMResetLog(void) {
-    [@"=== CCMediaSizer 诊断日志 ===\n" writeToFile:kLogPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    for (NSString *path in CCMLogPaths()) {
+        [@"=== CCMediaSizer 诊断日志 ===\n" writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    }
 }
 
 // ---------- 偏好 ----------
