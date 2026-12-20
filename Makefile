@@ -28,6 +28,8 @@ INSTALL_TARGET_PROCESSES = SpringBoard
 
 include $(THEOS_MAKE_PATH)/tweak.mk
 
-# 偏好设置面板（PreferenceLoader bundle）
-SUBPROJECTS += prefs
-include $(THEOS_MAKE_PATH)/aggregate.mk
+# 偏好设置面板为纯 plist（PreferenceLoader simple approach），不编译 bundle，
+# 从根本上避免 arm64e 架构不匹配导致「设置」App 加载面板失败。
+after-stage::
+	$(ECHO_NOTHING)mkdir -p "$(THEOS_STAGING_DIR)/Library/PreferenceLoader/Preferences"$(ECHO_END)
+	$(ECHO_NOTHING)cp "prefs/Resources/CCMediaSizerPrefs.plist" "$(THEOS_STAGING_DIR)/Library/PreferenceLoader/Preferences/CCMediaSizerPrefs.plist"$(ECHO_END)
