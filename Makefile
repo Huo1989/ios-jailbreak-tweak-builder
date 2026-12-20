@@ -5,10 +5,10 @@
 
 # 目标 SDK 版本与最低系统版本。需要 theos/sdks 里的 iPhoneOS16.5.sdk
 TARGET = iphone:clang:16.5:15.0
-# 只编 arm64：Linux 交叉工具链的 arm64e slice 用了过时 ABI，
-# 在 A12+ 设备的 arm64e SpringBoard 里加载会直接崩溃（安全模式）。
-# arm64-only 的 dylib 在 arm64e 设备上由 dyld 兼容加载，是 rootless tweak 的稳妥做法。
-ARCHS = arm64
+# 与 CCAster / CCSupport 等 iOS 16 rootless 项目一致：同时编 arm64 + arm64e。
+# arm64e 设备(A12+)的 SpringBoard 是 arm64e 进程，必须带 arm64e slice 才会被注入。
+# 之前 arm64-only 的 dylib 在 arm64e 设备上根本没被加载，这是 tweak 不生效的真正原因。
+ARCHS = arm64 arm64e
 
 # rootless 方案：deb 安装到 /var/jb，架构标识 iphoneos-arm64
 THEOS_PACKAGE_SCHEME = rootless

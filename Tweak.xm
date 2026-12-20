@@ -303,7 +303,6 @@ static void CCMPreferencesChanged(CFNotificationCenterRef center, void *observer
         NULL,
         CFNotificationSuspensionBehaviorCoalesce
     );
-
     // 延迟弹诊断窗（等 SpringBoard UI 就绪）
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         CCMShowDiagPopup();
