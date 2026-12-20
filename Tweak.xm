@@ -2,59 +2,84 @@
 #import <objc/runtime.h>
 #import <objc/message.h>
 #import <CoreFoundation/CoreFoundation.h>
+#import <stdio.h>
 
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
 
-// ControlCenterUIKit 布局结构（与系统一致：两个 NSUInteger）
 typedef struct { NSUInteger width; NSUInteger height; } CCUILayoutSize;
 typedef struct { NSUInteger x; NSUInteger y; } CCUILayoutPoint;
 typedef struct { CCUILayoutPoint origin; CCUILayoutSize size; } CCUILayoutRect;
 
 static CFStringRef const kCCMDomain = CFSTR("com.huo1989.ccmediasizer");
 static CFStringRef const kCCMChangedNotification = CFSTR("com.huo1989.ccmediasizer/preferencesChanged");
-// 多路径冗余：只要 tweak 被加载，至少有一个路径能写成
-static NSArray *const kLogPaths = nil;
 
 static BOOL gEnabled = YES;
 static NSInteger gMode = 0;
 static NSInteger gWidth = 2;
 static NSInteger gHeight = 2;
-static int gSizesHookLogCount = 0;   // 限制日志量
-static int gLayoutHookLogCount = 0;
 
-// ---------- 诊断日志：多路径冗余，用户可用 Filza 查看发我 ----------
-static NSArray *CCMLogPaths(void) {
-    return @[@"/tmp/ccm_debug.log",
-             @"/var/mobile/Documents/ccm_debug.log",
-             @"/var/jb/var/mobile/Documents/ccm_debug.log"];
+// ============ 诊断计数 ============
+static int gHookCallCount = 0;
+static int gLongPressAttachCount = 0;
+static NSString *gLastIdentifiers = @"(hook 从未被调用)";
+static UIWindow *gDiagWindow = nil;
+
+// ---------- 纯 C 日志：不依赖 Foundation，最可靠 ----------
+static void CCMCLog(const char *tag, const char *fmt, ...) {
+    char buf[2048];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    const char *paths[] = {
+        "/var/jb/ccm_inject_proof.txt",
+        "/tmp/ccm_debug.log",
+        "/var/mobile/Documents/ccm_debug.log",
+        NULL
+    };
+    for (int i = 0; paths[i] != NULL; i++) {
+        FILE *f = fopen(paths[i], "a");
+        if (f) {
+            fprintf(f, "[%s] %s\n", tag, buf);
+            fclose(f);
+        }
+    }
 }
 
-static void CCMLog(NSString *fmt, ...) {
-    va_list args;
-    va_start(args, fmt);
-    NSString *msg = [[NSString alloc] initWithFormat:fmt arguments:args];
-    va_end(args);
-    NSString *line = [NSString stringWithFormat:@"%@ %@\n", [NSDate.date description], msg];
-    NSData *data = [line dataUsingEncoding:NSUTF8StringEncoding];
-    for (NSString *path in CCMLogPaths()) {
+// ---------- 强制诊断弹窗：独立 UIWindow，不依赖 SpringBoard 内部 ----------
+static void CCMShowDiagPopup(void) {
+    dispatch_async(dispatch_get_main_queue(), ^{
         @try {
-            NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:path];
-            if (fh) {
-                [fh seekToEndOfFile];
-                [fh writeData:data];
-                [fh closeFile];
-            } else {
-                [line writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
-            }
-        } @catch (__unused NSException *e) {}
-    }
-}
+            NSString *msg = [NSString stringWithFormat:
+                @"tweak 已注入并运行\n\n"
+                "尺寸hook调用次数: %d\n"
+                "长按挂载次数: %d\n\n"
+                "控制中心模块列表:\n%@\n\n"
+                "当前设置: mode=%ld enabled=%d",
+                gHookCallCount, gLongPressAttachCount, gLastIdentifiers,
+                (long)gMode, gEnabled];
 
-static void CCMResetLog(void) {
-    for (NSString *path in CCMLogPaths()) {
-        [@"=== CCMediaSizer 诊断日志 ===\n" writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
-    }
+            gDiagWindow = [[UIWindow alloc] initWithFrame:[UIScreen mainScreen].bounds];
+            gDiagWindow.windowLevel = UIWindowLevelAlert + 100;
+            UIViewController *root = [[UIViewController alloc] init];
+            root.view.backgroundColor = [UIColor clearColor];
+            gDiagWindow.rootViewController = root;
+            [gDiagWindow makeKeyAndVisible];
+
+            UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"CCMediaSizer 诊断"
+                                                                          message:msg
+                                                                   preferredStyle:UIAlertControllerStyleAlert];
+            [alert addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+                gDiagWindow.hidden = YES;
+                gDiagWindow = nil;
+            }]];
+            [root presentViewController:alert animated:YES completion:nil];
+            CCMCLog("POPUP", "诊断弹窗已显示");
+        } @catch (NSException *e) {
+            CCMCLog("POPUP", "弹窗失败: %s", e.reason.UTF8String ?: "unknown");
+        }
+    });
 }
 
 // ---------- 偏好 ----------
@@ -93,7 +118,6 @@ static void CCMWriteMode(NSInteger mode) {
     CCMLoadPreferences();
 }
 
-// mode==0 返回 {0,0} 表示沿用系统默认
 static CCUILayoutSize CCMTargetSize(void) {
     NSUInteger w = 0, h = 0;
     switch (gMode) {
@@ -108,33 +132,32 @@ static CCUILayoutSize CCMTargetSize(void) {
     return (CCUILayoutSize){w, h};
 }
 
-// 音乐/正在播放模块 identifier（iOS 16 = com.apple.mediaremote.controlcenter.audio）
 static BOOL CCMIsMusicIdentifier(NSString *ident) {
     if (![ident isKindOfClass:[NSString class]]) return NO;
     NSString *s = ident.lowercaseString;
     if ([s containsString:@"mediaremote.controlcenter.audio"]) return YES;
     if ([s containsString:@"nowplaying"]) return YES;
     if ([s containsString:@"mediacontrols"]) return YES;
+    if ([s containsString:@"music"]) return YES;
     return NO;
 }
 
-// 改尺寸后强制控制中心重排（CCSupport 验证过的刷新方式）
 static void CCMRefreshLayout(void) {
     Class vcClass = NSClassFromString(@"CCUIModularControlCenterViewController");
     if (!vcClass) vcClass = NSClassFromString(@"CCUIModularControlCenterOverlayViewController");
-    if (!vcClass) { CCMLog(@"刷新失败: 找不到 collection controller 类"); return; }
+    if (!vcClass) { CCMCLog("REFRESH", "找不到 collection controller 类"); return; }
     SEL sharedSEL = NSSelectorFromString(@"_sharedCollectionViewController");
     SEL refreshSEL = NSSelectorFromString(@"_refreshPositionProviders");
     if ([vcClass respondsToSelector:sharedSEL]) {
         id collection = ((id (*)(id, SEL))objc_msgSend)((id)vcClass, sharedSEL);
         if (collection && [collection respondsToSelector:refreshSEL]) {
             ((void (*)(id, SEL))objc_msgSend)(collection, refreshSEL);
-            CCMLog(@"已触发 _refreshPositionProviders");
+            CCMCLog("REFRESH", "已触发 _refreshPositionProviders");
         } else {
-            CCMLog(@"刷新失败: collection 不响应 _refreshPositionProviders");
+            CCMCLog("REFRESH", "collection 不响应 _refreshPositionProviders");
         }
     } else {
-        CCMLog(@"刷新失败: 类不响应 _sharedCollectionViewController");
+        CCMCLog("REFRESH", "类不响应 _sharedCollectionViewController");
     }
 }
 
@@ -142,11 +165,11 @@ static void CCMPreferencesChanged(CFNotificationCenterRef center, void *observer
                                   CFStringRef name, const void *object,
                                   CFDictionaryRef userInfo) {
     CCMLoadPreferences();
-    CCMLog(@"收到偏好变更通知: mode=%ld w=%ld h=%ld enabled=%d", (long)gMode, (long)gWidth, (long)gHeight, gEnabled);
+    CCMCLog("PREFS", "偏好变更 mode=%ld w=%ld h=%ld enabled=%d", (long)gMode, (long)gWidth, (long)gHeight, gEnabled);
     CCMRefreshLayout();
 }
 
-// ================= CCSupport 验证过的真正尺寸 hook =================
+// ================= CCSupport 验证过的尺寸 hook =================
 %hook CCUIModuleCollectionViewController
 
 - (NSArray *)_sizesForModuleIdentifiers:(NSArray *)moduleIdentifiers
@@ -154,35 +177,33 @@ static void CCMPreferencesChanged(CFNotificationCenterRef center, void *observer
                      interfaceOrientation:(long long)interfaceOrientation {
     NSArray *sizes = %orig;
 
-    if (gSizesHookLogCount < 3) {
-        CCMLog(@"[尺寸hook] 调用, 模块数=%lu, 模块列表=%@", (unsigned long)moduleIdentifiers.count, moduleIdentifiers);
-        gSizesHookLogCount++;
+    gHookCallCount++;
+    gLastIdentifiers = [moduleIdentifiers description];
+    if (gHookCallCount <= 3) {
+        CCMCLog("SIZEHOOK", "第%d次调用, 模块数=%lu", gHookCallCount, (unsigned long)moduleIdentifiers.count);
+        CCMCLog("SIZEHOOK", "模块列表=%s", [moduleIdentifiers.description UTF8String]);
     }
 
     if (!gEnabled || !sizes) return sizes;
-
     NSMutableArray *sizesM = nil;
     CCUILayoutSize target = CCMTargetSize();
-    if (target.width == 0 || target.height == 0) return sizes;  // 默认尺寸，不改
+    if (target.width == 0 || target.height == 0) return sizes;
 
     for (NSString *ident in moduleIdentifiers) {
         if (!CCMIsMusicIdentifier(ident)) continue;
         NSUInteger idx = [moduleIdentifiers indexOfObject:ident];
         if (idx == NSNotFound || idx >= sizes.count) continue;
         if (!sizesM) sizesM = [sizes mutableCopy];
-
         CCUILayoutSize s;
         s.width = target.width;
         s.height = target.height;
         NSValue *newSize = [NSValue valueWithBytes:&s objCType:@encode(CCUILayoutSize)];
         [sizesM replaceObjectAtIndex:idx withObject:newSize];
-
-        CCMLog(@"[尺寸hook] 命中音乐模块 '%@' index=%lu -> %lu x %lu", ident, (unsigned long)idx, (unsigned long)target.width, (unsigned long)target.height);
+        CCMCLog("SIZEHOOK", "命中音乐模块 idx=%lu -> %lux%lu", (unsigned long)idx, (unsigned long)target.width, (unsigned long)target.height);
     }
     return sizesM ?: sizes;
 }
 
-// 给播放器模块挂长按手势（用于长按弹菜单）
 - (CCUILayoutRect)layoutView:(id)layoutView layoutRectForSubview:(UIView *)subview {
     CCUILayoutRect rect = %orig;
     if (![subview isKindOfClass:[UIView class]]) return rect;
@@ -191,11 +212,6 @@ static void CCMPreferencesChanged(CFNotificationCenterRef center, void *observer
     NSDictionary *containers = nil;
     @try { containers = [(id)self valueForKey:@"moduleContainerByIdentifier"]; } @catch (__unused NSException *e) {}
     if (!containers) @try { containers = [(id)self valueForKey:@"moduleContainerViewByIdentifier"]; } @catch (__unused NSException *e) {}
-
-    if (gLayoutHookLogCount < 2) {
-        CCMLog(@"[布局hook] container keys=%@", containers.allKeys);
-        gLayoutHookLogCount++;
-    }
 
     for (NSString *key in containers) {
         id value = containers[key];
@@ -215,20 +231,19 @@ static void CCMPreferencesChanged(CFNotificationCenterRef center, void *observer
     lp.minimumPressDuration = 0.35;
     lp.cancelsTouchesInView = NO;
     lp.delegate = (id)self;
-    objc_setAssociatedObject(lp, &kCCMAttachKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     objc_setAssociatedObject(view, &kCCMAttachKey, lp, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     [view addGestureRecognizer:lp];
-    CCMLog(@"[长按] 已给播放器 view(%@) 挂手势", NSStringFromClass(view.class));
+    gLongPressAttachCount++;
+    CCMCLog("LONGPRESS", "已挂手势 view=%s", NSStringFromClass(view.class).UTF8String);
 }
 
-// 允许我的长按和系统手势同时识别，避免被系统展开手势抢先
 - (BOOL)gestureRecognizer:(UIGestureRecognizer *)gestureRecognizer shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherGestureRecognizer {
     return YES;
 }
 
 - (void)ccm_showSizeMenu:(UILongPressGestureRecognizer *)gesture {
     if (gesture.state != UIGestureRecognizerStateBegan) return;
-    CCMLog(@"[长按] 触发菜单");
+    CCMCLog("LONGPRESS", "触发菜单");
 
     UIViewController *presenter = (UIViewController *)self;
     UIViewController *walk = (UIViewController *)self;
@@ -251,7 +266,6 @@ static void CCMPreferencesChanged(CFNotificationCenterRef center, void *observer
                 }
                 return;
             }
-            CCMLog(@"[长按] 选择 mode=%ld", (long)mode);
             CCMWriteMode(mode);
             CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(), kCCMChangedNotification, NULL, NULL, TRUE);
             CCMRefreshLayout();
@@ -271,8 +285,16 @@ static void CCMPreferencesChanged(CFNotificationCenterRef center, void *observer
 %ctor {
     %init;
     CCMLoadPreferences();
-    CCMResetLog();
-    CCMLog(@"=== tweak 已加载, 当前 mode=%ld w=%ld h=%ld enabled=%d ===", (long)gMode, (long)gWidth, (long)gHeight, gEnabled);
+
+    // 清空并写注入证明（纯 C，最可靠）
+    FILE *proof = fopen("/var/jb/ccm_inject_proof.txt", "w");
+    if (proof) {
+        fprintf(proof, "=== CCMediaSizer 注入证明 ===\n");
+        fprintf(proof, "CTOR 已执行, tweak 已注入 SpringBoard\n");
+        fclose(proof);
+    }
+    CCMCLog("CTOR", "tweak 已加载 mode=%ld enabled=%d", (long)gMode, gEnabled);
+
     CFNotificationCenterAddObserver(
         CFNotificationCenterGetDarwinNotifyCenter(),
         NULL,
@@ -281,6 +303,11 @@ static void CCMPreferencesChanged(CFNotificationCenterRef center, void *observer
         NULL,
         CFNotificationSuspensionBehaviorCoalesce
     );
+
+    // 延迟弹诊断窗（等 SpringBoard UI 就绪）
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        CCMShowDiagPopup();
+    });
 }
 
 #pragma clang diagnostic pop
