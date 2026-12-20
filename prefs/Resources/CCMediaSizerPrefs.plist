@@ -22,7 +22,7 @@
             <key>label</key>
             <string>控制中心「正在播放」模块尺寸</string>
             <key>footerText</key>
-            <string>选择宽高后返回控制中心即可生效，无需 Respring。系统控制中心为 4 列网格。</string>
+            <string>两种方式修改：① 在控制中心长按播放器模块直接选尺寸；② 用下面的选项。改完返回控制中心即可生效，无需 Respring。系统控制中心为 4 列网格。</string>
         </dict>
 
         <dict>
