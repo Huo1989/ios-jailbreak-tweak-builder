@@ -1,0 +1,10 @@
+# Theos 编译产物
+.theos/
+obj/
+packages/
+
+# 打包产物
+*.deb
+
+# macOS / 系统
+.DS_Store
