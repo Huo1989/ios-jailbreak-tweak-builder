@@ -1,5 +1,6 @@
 # 偏好设置面板 bundle（PreferenceLoader）
-ARCHS = arm64 arm64e
+# 只编 arm64，避免 Linux 工具链 arm64e ABI 不兼容导致加载崩溃
+ARCHS = arm64
 TARGET = iphone:clang:16.5:15.0
 
 include $(THEOS)/makefiles/common.mk
